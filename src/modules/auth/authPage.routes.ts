@@ -1,7 +1,10 @@
 import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import crypto from 'crypto';
 import argon2 from 'argon2';
-import { UserModel, OrganizationModel } from '@/models';
+import mongoose from 'mongoose';
+import { UserModel, OrganizationModel, UserSessionModel } from '@/models';
 import { TransactionalEmailService } from '@/core/integrations/channels';
+import { getStaffInvite, markStaffInviteRedeemed } from '@/modules/auth/staffInvites';
 import {
   listAuthPageRules,
   evaluatePasswordStrength,
@@ -11,6 +14,7 @@ import {
   generateTwoFactorRecoveryCodes,
   verifyTotpCode,
 } from '@/core/auth/authPageRules';
+import { toTitleCaseWords } from '@/core/auth/titleCaseWords';
 
 interface PendingConfirmation {
   code: string;
@@ -23,6 +27,45 @@ interface PendingConfirmation {
   attempts: number;
 }
 const activeConfirmationCodes = new Map<string, PendingConfirmation>();
+
+interface PendingPasswordReset {
+  email: string;
+  expiresAt: number;
+}
+// shortcut: in-memory reset tokens, move to MongoDB TTL collection before multi-instance deploy
+const activePasswordResetTokens = new Map<string, PendingPasswordReset>();
+
+interface PendingTwoFactorChallenge {
+  email: string;
+  userId: string;
+  organizationId: string;
+  role: string;
+  expiresAt: number;
+  attempts: number;
+}
+// shortcut: in-memory 2FA challenges (5 min TTL), move to MongoDB TTL collection before multi-instance deploy
+const pendingTwoFactorChallenges = new Map<string, PendingTwoFactorChallenge>();
+
+async function signSessionJwt(
+  app: FastifyInstance,
+  claims: { userId: string; email: string; organizationId: string; role: string }
+): Promise<string> {
+  const sessionId = crypto.randomBytes(16).toString('hex');
+  const token = app.jwt.sign({ ...claims, sessionId }, { expiresIn: '24h' });
+  if (mongoose.connection.readyState === 1) {
+    await UserSessionModel.create({
+      sessionId,
+      userId: claims.userId,
+      organizationId: claims.organizationId,
+      device: 'Web browser',
+      iconType: 'laptop',
+      ip: 'unknown',
+      userAgent: '',
+      revoked: false,
+    });
+  }
+  return token;
+}
 
 export async function registerAuthPageRoutes(app: FastifyInstance) {
   const loginEngine = new AuthLoginEngine();
@@ -58,8 +101,8 @@ export async function registerAuthPageRoutes(app: FastifyInstance) {
       signupSource?: string;
     };
 
-    const fullName = (body.fullName || '').trim();
-    const agencyName = (body.agencyName || '').trim();
+    const fullName = toTitleCaseWords(body.fullName || '');
+    const agencyName = toTitleCaseWords(body.agencyName || '');
     const email = (body.email || '').trim().toLowerCase();
     const phone = (body.phone || '').trim();
     const password = body.password || '';
@@ -152,8 +195,9 @@ export async function registerAuthPageRoutes(app: FastifyInstance) {
     });
 
     // 4. Dispatch Email with prominent 6-digit confirmation code via Resend
+    let confirmationSent = false;
     try {
-      await TransactionalEmailService.send({
+      const mailed = await TransactionalEmailService.send({
         to: email,
         subject: `Your TravelReel Confirmation Code: ${code} (${agencyName})`,
         category: 'INVITE',
@@ -193,23 +237,37 @@ export async function registerAuthPageRoutes(app: FastifyInstance) {
           </div>
         `,
       });
+      confirmationSent = mailed.success;
     } catch (mailErr: any) {
       console.warn('Confirmation code email dispatch note:', mailErr.message);
     }
 
-    const sessionToken = `jwt_${Buffer.from(email).toString('base64')}_${Date.now()}`;
+    if (!confirmationSent && process.env.NODE_ENV === 'production') {
+      return reply.status(503).send({
+        success: false,
+        requiresConfirmationCode: true,
+        email,
+        message: 'Workspace was created, but the confirmation email was not sent. Request a new code.',
+      });
+    }
+
     return reply.status(201).send({
       success: true,
+      requiresConfirmationCode: true,
+      emailSent: confirmationSent,
+      ...(confirmationSent || process.env.NODE_ENV === 'production' ? {} : { devConfirmationCode: code }),
       email,
       agencyName,
-      sessionToken,
       user: {
+        userId,
         email,
         role: 'OWNER',
         name: fullName,
         organizationId,
       },
-      message: 'Agency workspace created successfully! Confirmation code dispatched.',
+      message: confirmationSent
+        ? 'Agency workspace created successfully. Confirmation code sent.'
+        : 'Mailer is not configured. Use the development confirmation code on this machine only.',
     });
   });
 
@@ -228,21 +286,6 @@ export async function registerAuthPageRoutes(app: FastifyInstance) {
 
     const pending = activeConfirmationCodes.get(email);
     if (!pending) {
-      const dbUser = await UserModel.findOne({ email });
-      if (dbUser) {
-        return reply.send({
-          success: true,
-          verified: true,
-          message: 'Workspace already active.',
-          sessionToken: `jwt_${Buffer.from(email).toString('base64')}_${Date.now()}`,
-          user: {
-            email: dbUser.email,
-            role: dbUser.roleKey,
-            name: dbUser.name,
-            organizationId: dbUser.organizationId,
-          },
-        });
-      }
       return reply.status(400).send({
         error: 'Invalid request',
         message: 'No pending confirmation found. Please request a new code or sign in.',
@@ -275,18 +318,22 @@ export async function registerAuthPageRoutes(app: FastifyInstance) {
 
     // Success!
     activeConfirmationCodes.delete(email);
-    const dbUser = await UserModel.findOne({ email });
+    const dbUser = mongoose.connection.readyState === 1 ? await UserModel.findOne({ email }) : null;
+    const claims = {
+      userId: dbUser?.userId || pending.userId,
+      email,
+      role: dbUser?.roleKey || 'OWNER',
+      organizationId: dbUser?.organizationId || pending.organizationId,
+    };
 
     return reply.send({
       success: true,
       verified: true,
       message: 'Workspace activated successfully!',
-      sessionToken: `jwt_${Buffer.from(email).toString('base64')}_${Date.now()}`,
+      sessionToken: await signSessionJwt(app, claims),
       user: {
-        email,
-        role: dbUser?.roleKey || 'OWNER',
+        ...claims,
         name: dbUser?.name || pending.fullName,
-        organizationId: dbUser?.organizationId || pending.organizationId,
       },
     });
   });
@@ -312,23 +359,28 @@ export async function registerAuthPageRoutes(app: FastifyInstance) {
     }
 
     const existing = activeConfirmationCodes.get(email);
-    const fullName = existing?.fullName || 'Travel Partner';
-    const agencyName = existing?.agencyName || 'Your Agency';
+    if (!existing) {
+      return reply.send({
+        success: true,
+        emailSent: false,
+        message: 'If a signup is waiting for that email, a new code has been sent.',
+        remainingPerHour: rateCheck.remainingPerHour,
+      });
+    }
+    const fullName = existing.fullName;
+    const agencyName = existing.agencyName;
     const code = Math.floor(100000 + Math.random() * 900000).toString();
 
     activeConfirmationCodes.set(email, {
+      ...existing,
       code,
-      email,
-      fullName,
-      agencyName,
-      organizationId: existing?.organizationId || 'org_default',
-      userId: existing?.userId || 'usr_default',
       expiresAt: Date.now() + 15 * 60 * 1000,
       attempts: 0,
     });
 
+    let emailSent = false;
     try {
-      await TransactionalEmailService.send({
+      const mailed = await TransactionalEmailService.send({
         to: email,
         subject: `Your New Confirmation Code: ${code} (${agencyName})`,
         category: 'INVITE',
@@ -353,13 +405,26 @@ export async function registerAuthPageRoutes(app: FastifyInstance) {
           </div>
         `,
       });
+      emailSent = mailed.success;
     } catch (mailErr: any) {
       console.warn('Resend mail note:', mailErr.message);
     }
 
+    if (!emailSent && process.env.NODE_ENV === 'production') {
+      return reply.status(503).send({
+        success: false,
+        emailSent: false,
+        message: 'The confirmation email was not sent. Try again shortly.',
+      });
+    }
+
     return reply.send({
       success: true,
-      message: 'New confirmation code sent to your email.',
+      emailSent,
+      ...(emailSent || process.env.NODE_ENV === 'production' ? {} : { devConfirmationCode: code }),
+      message: emailSent
+        ? 'New confirmation code sent to your email.'
+        : 'Mailer is not configured. Use the development confirmation code on this machine only.',
       remainingPerHour: rateCheck.remainingPerHour,
     });
   });
@@ -420,6 +485,41 @@ export async function registerAuthPageRoutes(app: FastifyInstance) {
         }
         if (passwordMatches) {
           loginEngine.clearLockout(email);
+          const claims = {
+            userId: dbUser.userId,
+            email: dbUser.email,
+            role: dbUser.roleKey,
+            organizationId: dbUser.organizationId,
+          };
+          const hasTwoFactor = Boolean(
+            dbUser.twoFactorEnabled && (dbUser as { totpSecret?: string }).totpSecret
+          );
+          if (hasTwoFactor) {
+            pendingTwoFactorChallenges.set(email, {
+              email,
+              userId: dbUser.userId,
+              organizationId: dbUser.organizationId,
+              role: dbUser.roleKey,
+              expiresAt: Date.now() + 5 * 60 * 1000,
+              attempts: 0,
+            });
+            if (pendingTwoFactorChallenges.size > 500) {
+              const oldestKey = pendingTwoFactorChallenges.keys().next().value;
+              if (oldestKey) pendingTwoFactorChallenges.delete(oldestKey);
+            }
+            return {
+              success: true,
+              isLocked: false,
+              isEmailConfirmed: true,
+              isWorkspaceSuspended: false,
+              requiresTwoFactor: true,
+              requiresWorkspaceSelection: false,
+              user: {
+                ...claims,
+                name: dbUser.name,
+              },
+            };
+          }
           return {
             success: true,
             isLocked: false,
@@ -427,12 +527,10 @@ export async function registerAuthPageRoutes(app: FastifyInstance) {
             isWorkspaceSuspended: false,
             requiresTwoFactor: false,
             requiresWorkspaceSelection: false,
-            sessionToken: `jwt_${Buffer.from(email).toString('base64')}_${Date.now()}`,
+            sessionToken: await signSessionJwt(app, claims),
             user: {
-              email: dbUser.email,
-              role: dbUser.roleKey,
+              ...claims,
               name: dbUser.name,
-              organizationId: dbUser.organizationId,
             },
           };
         }
@@ -461,38 +559,137 @@ export async function registerAuthPageRoutes(app: FastifyInstance) {
     return confirmationLimiter.canResend(email);
   });
 
-  // 5. Validate Invite Token & Seat Capacity
-  app.post('/api/v1/auth/validate-invite', async (req) => {
-    const body = req.body as {
-      token: string;
-      workspaceCurrentSeats?: number;
-      workspaceMaxSeats?: number;
-      isRevoked?: boolean;
-      isExpired?: boolean;
-    };
-
+  // 5. Validate Invite Token & Seat Capacity (both GET and POST)
+  const buildInviteValidation = async (token: string) => {
+    const stored = getStaffInvite(token);
+    if (!stored) {
+      return {
+        statusCode: 400,
+        body: { success: false, message: 'Invitation token is unknown, expired, or revoked.' },
+      };
+    }
+    const expired = Date.now() > stored.expiresAt;
+    let currentSeats = 0;
+    if (mongoose.connection.readyState === 1) {
+      currentSeats = await UserModel.countDocuments({ organizationId: stored.organizationId });
+    }
     const invite = {
-      token: body.token,
-      agencyName: 'Agency Workspace',
-      inviterName: 'Workspace Owner',
-      role: 'TRAVEL_CONSULTANT',
-      invitedEmail: 'staff@agency.ng',
-      isExpired: Boolean(body.isExpired),
-      isSingleUseRedeemed: false,
-      isRevoked: Boolean(body.isRevoked),
-      isSeatAvailable: true,
+      token: stored.token,
+      agencyName: stored.agencyName,
+      inviterName: stored.inviterName,
+      role: stored.roleKey,
+      invitedEmail: stored.email,
+      isExpired: expired,
+      isSingleUseRedeemed: stored.redeemed,
+      isRevoked: stored.revoked,
+      isSeatAvailable: currentSeats < stored.maxSeats,
+      isExistingUser: false,
+      isOutOfSeats: false,
+      currentSeats,
+      maxSeats: stored.maxSeats,
     };
-
     const seatCheck = validateInviteState({
       invite,
-      workspaceCurrentSeats: body.workspaceCurrentSeats ?? 2,
-      workspaceMaxSeats: body.workspaceMaxSeats ?? 3,
+      workspaceCurrentSeats: currentSeats,
+      workspaceMaxSeats: stored.maxSeats,
     });
-
     return {
-      invite,
-      validation: seatCheck,
+      statusCode: 200,
+      body: {
+        success: seatCheck.canAccept,
+        invite: { ...invite, isOutOfSeats: !seatCheck.canAccept && !expired && !stored.revoked && !stored.redeemed },
+        validation: seatCheck,
+      },
     };
+  };
+
+  app.get('/api/v1/auth/validate-invite', async (req: FastifyRequest, reply: FastifyReply) => {
+    const query = (req.query || {}) as { token?: string };
+    const token = (query.token || '').trim();
+    if (!token) {
+      return reply.status(400).send({ success: false, message: 'Invitation token is required.' });
+    }
+    const result = await buildInviteValidation(token);
+    return reply.status(result.statusCode).send(result.body);
+  });
+
+  app.post('/api/v1/auth/validate-invite', async (req: FastifyRequest, reply: FastifyReply) => {
+    const body = (req.body || {}) as { token?: string };
+    const token = (body.token || '').trim();
+    if (!token) {
+      return reply.status(400).send({ success: false, message: 'Invitation token is required.' });
+    }
+    const result = await buildInviteValidation(token);
+    return reply.status(result.statusCode).send(result.body);
+  });
+
+  // 5b. Accept Staff Invitation
+  app.post('/api/v1/auth/accept-invite', async (req: FastifyRequest, reply: FastifyReply) => {
+    const body = (req.body || {}) as { token?: string; fullName?: string; password?: string };
+    const token = (body.token || '').trim();
+    const password = body.password || '';
+    if (!token) {
+      return reply.status(400).send({ success: false, message: 'Invitation token is required.' });
+    }
+    if (password.length < 10) {
+      return reply.status(400).send({
+        success: false,
+        message: 'Password must be at least 10 characters long.',
+      });
+    }
+    const stored = getStaffInvite(token);
+    if (!stored || stored.revoked || stored.redeemed || Date.now() > stored.expiresAt) {
+      return reply.status(400).send({
+        success: false,
+        message: 'Invitation token is unknown, expired, redeemed, or revoked.',
+      });
+    }
+    if (mongoose.connection.readyState !== 1) {
+      return reply.status(503).send({
+        success: false,
+        message: 'Cannot create the account while the database is unavailable.',
+      });
+    }
+    const currentSeats = await UserModel.countDocuments({ organizationId: stored.organizationId });
+    if (currentSeats >= stored.maxSeats) {
+      return reply.status(403).send({ success: false, message: 'This workspace has no seats left.' });
+    }
+    const existing = await UserModel.findOne({ email: stored.email });
+    if (existing) {
+      return reply.status(409).send({ success: false, message: 'An account with this email already exists.' });
+    }
+    const fullName = (body.fullName || stored.fullName).trim() || stored.fullName;
+    const initials =
+      fullName
+        .split(' ')
+        .filter(Boolean)
+        .map((part) => part[0])
+        .join('')
+        .toUpperCase()
+        .slice(0, 2) || 'ST';
+    const userId = `usr_${Date.now().toString(36)}_${Math.random().toString(36).substring(2, 6)}`;
+    await UserModel.create({
+      userId,
+      organizationId: stored.organizationId,
+      name: fullName,
+      email: stored.email,
+      passwordHash: await argon2.hash(password),
+      initials,
+      roleKey: stored.roleKey,
+      roleLabel: stored.roleKey,
+      branch: stored.branchId || 'Headquarters, Nigeria',
+      phone: '',
+      statusText: 'Active',
+      isLive: true,
+      bookingsCount: 0,
+      salesMonthKobo: 0,
+      collectedMonthKobo: 0,
+    });
+    markStaffInviteRedeemed(token);
+    return reply.send({
+      success: true,
+      message: 'Invitation accepted. You can now sign in with your email and password.',
+    });
   });
 
   // 6. Generate 2FA Recovery Codes
@@ -506,28 +703,191 @@ export async function registerAuthPageRoutes(app: FastifyInstance) {
   });
 
   // 7. Verify TOTP 2FA Code
-  app.post('/api/v1/auth/verify-2fa', async (req) => {
-    const body = req.body as { code: string; secret?: string };
-    return verifyTotpCode(body.code, body.secret || 'TOTP_SECRET');
-  });
-
-  // 8. Password Reset Request & Last 3 Password History
-  app.post('/api/v1/auth/reset-password-attempt', async (req) => {
-    const body = req.body as { userId: string; newPassword: string };
-    const newHash = `hash_${Buffer.from(body.newPassword).toString('hex').slice(0, 16)}`;
-
-    const allowed = loginEngine.canUseNewPassword(body.userId, newHash);
-    if (!allowed) {
-      return {
+  app.post('/api/v1/auth/verify-2fa', async (req: FastifyRequest, reply: FastifyReply) => {
+    const body = (req.body || {}) as { email?: string; code?: string };
+    const email = (body.email || '').trim().toLowerCase();
+    if (!email || mongoose.connection.readyState !== 1) {
+      return reply.status(401).send({
+        valid: false,
         success: false,
-        message: 'Security policy violation: Your new password cannot be the same as any of your last 3 passwords.',
-      };
+        message: 'A real login challenge is required.',
+      });
+    }
+    const challenge = pendingTwoFactorChallenges.get(email);
+    if (!challenge || Date.now() > challenge.expiresAt) {
+      pendingTwoFactorChallenges.delete(email);
+      return reply.status(401).send({
+        valid: false,
+        success: false,
+        message: 'Your 2FA challenge has expired. Please sign in again.',
+      });
+    }
+    if (challenge.attempts >= 5) {
+      pendingTwoFactorChallenges.delete(email);
+      return reply.status(429).send({
+        valid: false,
+        success: false,
+        message: 'Too many invalid 2FA attempts. Please sign in again.',
+      });
     }
 
-    loginEngine.recordPasswordChange(body.userId, newHash);
-    return {
-      success: true,
-      message: 'Password reset successfully. All active sessions have been terminated. Confirmation email sent.',
+    const dbUser = await UserModel.findOne({ email });
+    const secret = (dbUser as { totpSecret?: string } | null)?.totpSecret || '';
+    if (!dbUser || !secret) {
+      return reply.status(401).send({
+        valid: false,
+        success: false,
+        message: 'Invalid verification code.',
+      });
+    }
+    const result = verifyTotpCode(body.code || '', secret);
+    if (!result.valid) {
+      challenge.attempts += 1;
+      if (challenge.attempts >= 5) {
+        pendingTwoFactorChallenges.delete(email);
+        return reply.status(429).send({
+          valid: false,
+          success: false,
+          timeWindowSeconds: result.timeWindowSeconds,
+          message: 'Too many invalid 2FA attempts. Please sign in again.',
+        });
+      }
+      return reply.status(401).send({
+        valid: false,
+        success: false,
+        timeWindowSeconds: result.timeWindowSeconds,
+        message: 'Invalid verification code.',
+      });
+    }
+
+    pendingTwoFactorChallenges.delete(email);
+    const claims = {
+      userId: dbUser.userId,
+      email: dbUser.email,
+      role: dbUser.roleKey,
+      organizationId: dbUser.organizationId,
     };
+
+    return reply.send({
+      valid: true,
+      success: true,
+      timeWindowSeconds: result.timeWindowSeconds,
+      sessionToken: await signSessionJwt(app, claims),
+      user: {
+        ...claims,
+        name: dbUser.name,
+      },
+    });
+  });
+
+  // 8. Forgot Password Request
+  app.post('/api/v1/auth/forgot-password', async (req: FastifyRequest, reply: FastifyReply) => {
+    const body = (req.body || {}) as { email?: string };
+    const email = (body.email || '').trim().toLowerCase();
+    if (!email || !email.includes('@')) {
+      return reply.status(400).send({
+        success: false,
+        message: 'A valid work email address is required.',
+      });
+    }
+
+    if (mongoose.connection.readyState !== 1) {
+      return reply.status(503).send({
+        success: false,
+        message: 'Password reset is unavailable while the database is down.',
+      });
+    }
+    const dbUser = await UserModel.findOne({ email }).select('email').lean();
+    if (!dbUser) {
+      return reply.send({
+        success: true,
+        message: 'If an account matches that email, a password reset link has been sent.',
+      });
+    }
+
+    const resetToken = crypto.randomBytes(24).toString('hex');
+    const appOrigin = process.env.APP_ORIGIN || 'http://localhost:3000';
+    const resetUrl = `${appOrigin}/auth/reset-password?token=${resetToken}`;
+    const mailed = await TransactionalEmailService.send({
+      to: email,
+      subject: 'Reset your TravelReel password',
+      category: 'ALERT',
+      htmlContent: `<p>Use this link within 30 minutes to reset your password:</p><p><a href="${resetUrl}">${resetUrl}</a></p>`,
+    });
+    if (!mailed.success && process.env.NODE_ENV === 'production') {
+      return reply.status(503).send({
+        success: false,
+        message: 'The password reset email was not sent.',
+      });
+    }
+    activePasswordResetTokens.set(resetToken, {
+      email,
+      expiresAt: Date.now() + 30 * 60 * 1000,
+    });
+    if (activePasswordResetTokens.size > 500) {
+      const oldestKey = activePasswordResetTokens.keys().next().value;
+      if (oldestKey) activePasswordResetTokens.delete(oldestKey);
+    }
+
+    const exposeDevResetToken =
+      !mailed.success &&
+      process.env.NODE_ENV === 'development' &&
+      process.env.ALLOW_DEV_AUTH_TOKENS === 'true';
+
+    return reply.send({
+      success: true,
+      emailSent: mailed.success,
+      ...(exposeDevResetToken ? { devResetToken: resetToken } : {}),
+      message: mailed.success
+        ? 'If an account matches that email, a password reset link has been sent.'
+        : 'Mailer is not configured. Contact your administrator or enable ALLOW_DEV_AUTH_TOKENS in local development.',
+    });
+  });
+
+  // 9. Password Reset Request & Last 3 Password History
+  app.post('/api/v1/auth/reset-password-attempt', async (req: FastifyRequest, reply: FastifyReply) => {
+    const body = (req.body || {}) as { userId?: string; token?: string; newPassword?: string };
+    const newPassword = body.newPassword || '';
+    if (newPassword.length < 10) {
+      return reply.status(400).send({
+        success: false,
+        message: 'Password must be at least 10 characters long.',
+      });
+    }
+
+    const token = (body.token || '').trim();
+    const pending = token ? activePasswordResetTokens.get(token) : undefined;
+    if (!pending || Date.now() > pending.expiresAt) {
+      if (pending) activePasswordResetTokens.delete(token);
+      return reply.status(400).send({
+        success: false,
+        message: 'Invalid or expired password reset token.',
+      });
+    }
+    if (mongoose.connection.readyState !== 1) {
+      return reply.status(503).send({
+        success: false,
+        message: 'Cannot reset the password while the database is unavailable.',
+      });
+    }
+    const user = await UserModel.findOne({ email: pending.email });
+    if (!user) {
+      activePasswordResetTokens.delete(token);
+      return reply.status(400).send({
+        success: false,
+        message: 'Invalid or expired password reset token.',
+      });
+    }
+    user.passwordHash = await argon2.hash(newPassword);
+    await user.save();
+    await UserSessionModel.updateMany(
+      { userId: user.userId, revoked: false },
+      { $set: { revoked: true } }
+    );
+    activePasswordResetTokens.delete(token);
+    return reply.send({
+      success: true,
+      message: 'Password reset successfully. All active sessions have been terminated.',
+    });
   });
 }

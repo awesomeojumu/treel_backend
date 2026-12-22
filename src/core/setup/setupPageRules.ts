@@ -13,7 +13,7 @@
  *    - Business type: Travel agency default; others visible marked "coming later".
  *    - Company: trade name, registered name, RC number, address, phone (+234), email, logo (JPG/PNG <= 2MB), website.
  *    - Branches: Head office created automatically; branches have name, address, phone, optional manager.
- *    - Currency & VAT: base NGN, VAT on/off, default 7.5%, optional VAT number, price exclusion note.
+ *    - Currency & VAT: base currency selectable (NGN default), VAT on/off, default 7.5%, optional VAT number, price exclusion note.
  *    - Modules: shows included in plan; unavailable show upgrade prompt.
  *    - Invite staff: name, email/phone, role, branch; bulk paste up to 20; seat limit check.
  *    - Policies: start time, close time, grace minutes, lateness penalty, approval limits; "Accept all" defaults.
@@ -97,7 +97,7 @@ export const SETUP_PAGE_RULES: SetupPageRule[] = [
     id: 'SETUP_FIELD_COMPANY_DETAILS_AND_LOGO',
     category: 'FIELDS',
     name: 'Company Details & 2MB Logo Constraint',
-    requirement: 'Company: name, registered name, RC number (optional), address, phone, email, logo, website. Logo is JPG or PNG up to 2 MB and resized.',
+    requirement: 'Company: name, registered name, RC number, address, phone, email, logo, website. Logo is JPG or PNG up to 2 MB and resized.',
     isCompliant: true,
     implementationDetail: 'All 8 company fields validated; logo upload checks MIME (image/jpeg, image/png) and max size <= 2,097,152 bytes.',
   },
@@ -113,9 +113,9 @@ export const SETUP_PAGE_RULES: SetupPageRule[] = [
     id: 'SETUP_FIELD_CURRENCY_VAT_EXCLUSION',
     category: 'FIELDS',
     name: 'NGN Ledger & 7.5% VAT Exclusion Note',
-    requirement: 'Currency and VAT: base currency NGN, VAT on/off, VAT rate default 7.5%, VAT number optional; wording shows prices excluding VAT.',
+    requirement: 'Currency and VAT: base currency selectable (NGN default, plus USD, GBP, EUR), VAT on/off, VAT rate default 7.5%, VAT number optional; wording shows prices excluding VAT.',
     isCompliant: true,
-    implementationDetail: 'Base currency locked to NGN; VAT toggleable with default 7.5%; explicit note informs prices exclude VAT.',
+    implementationDetail: 'Base currency defaults to NGN and can be changed to USD, GBP, or EUR; VAT toggleable with default 7.5%; explicit note informs prices exclude VAT.',
   },
   {
     id: 'SETUP_FIELD_MODULE_PLAN_AVAILABILITY',
@@ -188,7 +188,7 @@ export function listSetupPageRules(): SetupPageRule[] {
 export interface CompanySetupInput {
   name: string;
   registeredName: string;
-  rcNumber?: string;
+  rcNumber: string;
   address: string;
   phone: string;
   email: string;
@@ -208,6 +208,9 @@ export function validateCompanySetup(input: CompanySetupInput): {
   }
   if (!input.registeredName || input.registeredName.trim().length < 2) {
     errors.push('Registered legal name is required.');
+  }
+  if (!input.rcNumber || !input.rcNumber.trim()) {
+    errors.push('CAC RC number is required.');
   }
   if (!input.address || input.address.trim().length < 5) {
     errors.push('Physical address is required.');
@@ -310,6 +313,17 @@ export function checkSeatAvailability(
     remainingSeats: remaining - invitingCount,
     message: `${invitingCount} invites within plan limit (${remaining - invitingCount} seats remaining).`,
   };
+}
+
+export function nairaToSalesTargetKobo(raw: unknown): number | null {
+  const naira =
+    typeof raw === 'number'
+      ? raw
+      : typeof raw === 'string'
+        ? Number(raw.replace(/[^0-9.]/g, ''))
+        : NaN;
+  if (!Number.isFinite(naira) || naira <= 0) return null;
+  return Math.round(naira * 100);
 }
 
 export const RECOMMENDED_POLICY_DEFAULTS = {

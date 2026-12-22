@@ -201,12 +201,12 @@ describe('Page 1. Auth Specification Engine', () => {
         expect(code).toMatch(/^[A-Z0-9]{4}-[A-Z0-9]{4}$/);
       }
 
-      // TOTP check
-      const validTotp = verifyTotpCode('123456', 'SECRET');
+      // RFC 6238 SHA1 vector: secret ASCII, time 59s, code 287082
+      const validTotp = verifyTotpCode('287082', '12345678901234567890', 59_000);
       expect(validTotp.valid).toBe(true);
       expect(validTotp.timeWindowSeconds).toBe(30);
 
-      const invalidTotp = verifyTotpCode('000001', 'SECRET');
+      const invalidTotp = verifyTotpCode('123456', '12345678901234567890', 59_000);
       expect(invalidTotp.valid).toBe(false);
     });
 

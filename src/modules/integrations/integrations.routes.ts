@@ -117,8 +117,12 @@ export async function registerIntegrationsRoutes(app: FastifyInstance): Promise<
   app.post(
     '/api/v1/integrations/gds/parse',
     async (request: FastifyRequest, reply: FastifyReply) => {
-      const body = request.body as { rawPnr: string };
-      if (!body.rawPnr || typeof body.rawPnr !== 'string') {
+      const authUser = (request as any).authUser as { userId?: string; organizationId?: string } | undefined;
+      if (!authUser?.userId || !authUser?.organizationId) {
+        return reply.status(401).send({ error: 'Authentication required.' });
+      }
+      const body = (request.body || {}) as { rawPnr?: unknown };
+      if (!body.rawPnr || typeof body.rawPnr !== 'string' || !body.rawPnr.trim()) {
         return reply.status(400).send({ error: 'rawPnr text is required' });
       }
 

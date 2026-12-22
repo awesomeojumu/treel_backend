@@ -4,6 +4,7 @@ import {
   parseBulkStaffInvites,
   checkSeatAvailability,
   RECOMMENDED_POLICY_DEFAULTS,
+  nairaToSalesTargetKobo,
 } from '@/core/setup/setupPageRules';
 
 describe('Page 2. Setup Specification Engine', () => {
@@ -60,6 +61,7 @@ describe('Page 2. Setup Specification Engine', () => {
       const oversized = validateCompanySetup({
         name: 'Skyline Travels',
         registeredName: 'Skyline Travels Nigeria Ltd',
+        rcNumber: 'RC-1849204',
         address: 'Victoria Island, Lagos',
         phone: '+234 803 123 4567',
         email: 'info@skylinetravels.ng',
@@ -73,6 +75,7 @@ describe('Page 2. Setup Specification Engine', () => {
       const badFormat = validateCompanySetup({
         name: 'Skyline Travels',
         registeredName: 'Skyline Travels Nigeria Ltd',
+        rcNumber: 'RC-1849204',
         address: 'Victoria Island, Lagos',
         phone: '+234 803 123 4567',
         email: 'info@skylinetravels.ng',
@@ -81,6 +84,29 @@ describe('Page 2. Setup Specification Engine', () => {
       });
       expect(badFormat.valid).toBe(false);
       expect(badFormat.errors).toContain('Logo must be a JPG or PNG file.');
+    });
+
+    it('requires CAC RC number on company setup', () => {
+      const missing = validateCompanySetup({
+        name: 'Skyline Travels',
+        registeredName: 'Skyline Travels Nigeria Ltd',
+        address: 'Plot 12 Adeola Odeku St, Victoria Island, Lagos',
+        phone: '+234 803 123 4567',
+        email: 'info@skylinetravels.ng',
+      });
+      expect(missing.valid).toBe(false);
+      expect(missing.errors).toContain('CAC RC number is required.');
+
+      const blank = validateCompanySetup({
+        name: 'Skyline Travels',
+        registeredName: 'Skyline Travels Nigeria Ltd',
+        rcNumber: '   ',
+        address: 'Plot 12 Adeola Odeku St, Victoria Island, Lagos',
+        phone: '+234 803 123 4567',
+        email: 'info@skylinetravels.ng',
+      });
+      expect(blank.valid).toBe(false);
+      expect(blank.errors).toContain('CAC RC number is required.');
     });
 
     it('parses bulk staff paste of up to 20 invites and validates seat allocation', () => {
@@ -127,6 +153,13 @@ describe('Page 2. Setup Specification Engine', () => {
 
       const watRule = listSetupPageRules().find((r) => r.id === 'SETUP_EDGE_NIGERIAN_PHONE_AND_WAT_TIMEZONE');
       expect(watRule?.isCompliant).toBe(true);
+    });
+
+    it('parses owner monthly sales target naira into kobo and rejects empty values', () => {
+      expect(nairaToSalesTargetKobo(2500000)).toBe(250000000);
+      expect(nairaToSalesTargetKobo('2,500,000')).toBe(250000000);
+      expect(nairaToSalesTargetKobo('')).toBeNull();
+      expect(nairaToSalesTargetKobo(0)).toBeNull();
     });
   });
 });

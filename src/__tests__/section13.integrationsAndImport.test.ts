@@ -10,6 +10,7 @@ import {
   MultiProviderSMSWithFallback,
 } from '@/core/integrations/channels';
 import { DataImportEngine } from '@/core/integrations/dataImport';
+import { sanitizeImportRecord } from '@/modules/integrations/subscriptionAndImport.routes';
 import { AppStoreComplianceGuard } from '@/core/integrations/appStoreGuard';
 
 describe('Section 13: Integrations & Delivery Mechanisms', () => {
@@ -121,8 +122,13 @@ describe('Section 13: Integrations & Delivery Mechanisms', () => {
       expect(invite.htmlContent).toContain('Valid for 72 hours');
 
       const result = await TransactionalEmailService.send(invite);
-      expect(result.success).toBe(true);
       expect(result.channel).toBe('EMAIL');
+      if (process.env.RESEND_API_KEY && !process.env.RESEND_API_KEY.includes('mock') && !process.env.RESEND_API_KEY.includes('dummy')) {
+        expect(result.provider).toBe('Resend');
+      } else {
+        expect(result.success).toBe(false);
+        expect(result.provider).toBe('unconfigured');
+      }
     });
 
     it('validates Expo Push tokens and dispatches notifications', async () => {
@@ -246,6 +252,17 @@ describe('Section 13: Integrations & Delivery Mechanisms', () => {
 
       // Account deletion is compliant on mobile
       expect(AppStoreComplianceGuard.isAccountDeletionAllowedOnMobile()).toBe(true);
+    });
+  });
+
+  describe('6. Import record keys', () => {
+    it('drops prototype keys instead of copying them onto the result', () => {
+      const cleaned = sanitizeImportRecord(
+        JSON.parse('{"name":"Ada","__proto__":{"admin":true},"constructor":{"polluted":true}}')
+      );
+      expect(cleaned.name).toBe('Ada');
+      expect(Object.keys(cleaned)).toEqual(['name']);
+      expect(({} as { admin?: boolean }).admin).toBeUndefined();
     });
   });
 });

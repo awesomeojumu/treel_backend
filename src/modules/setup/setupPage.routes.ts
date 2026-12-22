@@ -1,11 +1,16 @@
 import { FastifyInstance } from 'fastify';
+import mongoose from 'mongoose';
+import { DEFAULT_WORKSPACE_MODULES, OrganizationModel } from '@/models';
 import {
   listSetupPageRules,
   validateCompanySetup,
   parseBulkStaffInvites,
   checkSeatAvailability,
   RECOMMENDED_POLICY_DEFAULTS,
+  nairaToSalesTargetKobo,
 } from '@/core/setup/setupPageRules';
+
+const ALLOWED_MODULES = new Set<string>(DEFAULT_WORKSPACE_MODULES);
 
 export async function registerSetupPageRoutes(app: FastifyInstance) {
   // 1. List all 17 Page 2 Setup Rules across 3 categories
@@ -71,12 +76,76 @@ export async function registerSetupPageRoutes(app: FastifyInstance) {
   });
 
   // 6. Complete Setup & Return Dashboard To-Dos
-  app.post('/api/v1/setup/complete', async (req) => {
-    const body = req.body as {
+  app.post('/api/v1/setup/complete', async (req, reply) => {
+    const authUser = (req as any).authUser as
+      | { organizationId?: string; userId?: string; role?: string }
+      | undefined;
+    if (!authUser?.organizationId || !authUser?.userId) {
+      return reply.status(401).send({
+        success: false,
+        message: 'Authentication required to complete workspace setup.',
+      });
+    }
+    if (authUser.role !== 'OWNER' && authUser.role !== 'PLANEXI_SUPER_ADMIN') {
+      return reply.status(403).send({
+        success: false,
+        message: 'Only the workspace owner can complete workspace setup.',
+      });
+    }
+
+    const body = (req.body || {}) as {
       skippedSteps?: string[];
       companyName?: string;
+      agencyName?: string;
+      rcNumber?: string;
+      enabledModules?: unknown;
+      policies?: { monthlySalesTargetNaira?: unknown };
+      monthlySalesTargetNaira?: unknown;
     };
+    const rcNumber = (body.rcNumber || '').trim();
+    if (!rcNumber) {
+      return reply.status(400).send({
+        success: false,
+        message: 'CAC RC Number is required.',
+      });
+    }
+    const resolvedCompany = (body.companyName || body.agencyName || '').trim();
     const skipped = body.skippedSteps || [];
+    const policiesSkipped = skipped.includes('policies');
+    const monthlySalesTargetKobo = nairaToSalesTargetKobo(
+      body.policies?.monthlySalesTargetNaira ?? body.monthlySalesTargetNaira
+    );
+    if (!policiesSkipped && monthlySalesTargetKobo === null) {
+      return reply.status(400).send({
+        success: false,
+        message: 'Monthly sales target is required.',
+      });
+    }
+    const sanitizedModules = Array.isArray(body.enabledModules)
+      ? Array.from(
+          new Set(
+            body.enabledModules.filter(
+              (m): m is string => typeof m === 'string' && ALLOWED_MODULES.has(m)
+            )
+          )
+        )
+      : [...DEFAULT_WORKSPACE_MODULES];
+
+    if (mongoose.connection.readyState === 1) {
+      await OrganizationModel.findOneAndUpdate(
+        { organizationId: authUser.organizationId },
+        {
+          $set: {
+            ...(resolvedCompany ? { name: resolvedCompany } : {}),
+            rcNumber,
+            enabledModules: sanitizedModules,
+            ...(monthlySalesTargetKobo ? { monthlySalesTargetKobo } : {}),
+          },
+        },
+        { new: true }
+      ).catch(() => {});
+    }
+
     const todoList: string[] = [];
 
     if (skipped.includes('branches')) {
@@ -94,9 +163,15 @@ export async function registerSetupPageRoutes(app: FastifyInstance) {
     if (skipped.includes('policies')) {
       todoList.push('Review and configure agency lateness and approval limit policies');
     }
+    if (!monthlySalesTargetKobo) {
+      todoList.push('Set the monthly sales target');
+    }
 
     return {
       success: true,
+      companyName: resolvedCompany || undefined,
+      enabledModules: sanitizedModules,
+      monthlySalesTargetKobo: monthlySalesTargetKobo || undefined,
       completedAt: new Date().toISOString(),
       showWhatToDoFirst: true,
       pendingHomeTodos: todoList,

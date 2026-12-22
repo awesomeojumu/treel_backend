@@ -1,4 +1,7 @@
 import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
+import mongoose from 'mongoose';
+import { OrganizationModel } from '@/models';
+import { nairaToSalesTargetKobo } from '@/core/setup/setupPageRules';
 import {
   WORKSPACE_SETTINGS_RULES,
   validateBranchDeletion,
@@ -377,6 +380,147 @@ export async function registerWorkspaceSettingsRoutes(app: FastifyInstance): Pro
       currencyVat: SEED_CURRENCY_VAT,
       notificationRules: SEED_NOTIFICATION_RULES,
     };
+  });
+
+  // shortcut: per-tenant in-memory workspace settings map, move to MongoDB OrganizationModel before multi-instance deploy
+  const tenantWorkspaceSettings = new Map<
+    string,
+    {
+      organisation: OrganisationProfile;
+      branding: BrandingSettings;
+      currencyVat: CurrencyVatSettings;
+      notificationRules: NotificationRule[];
+      auditTrail: SettingsAuditRecord[];
+    }
+  >();
+
+  const getTenantWorkspaceState = (orgId: string) => {
+    let state = tenantWorkspaceSettings.get(orgId);
+    if (!state) {
+      state = {
+        organisation: { ...SEED_ORGANISATION },
+        branding: { ...SEED_BRANDING },
+        currencyVat: { ...SEED_CURRENCY_VAT },
+        notificationRules: [...SEED_NOTIFICATION_RULES],
+        auditTrail: [],
+      };
+      tenantWorkspaceSettings.set(orgId, state);
+    }
+    return state;
+  };
+
+  app.put('/api/v1/settings/workspace', async (req: FastifyRequest, reply: FastifyReply) => {
+    const authUser = (req as any).authUser as
+      | { userId?: string; email?: string; organizationId?: string; role?: string }
+      | undefined;
+    const role = String(authUser?.role || '').toUpperCase();
+    if (!authUser?.userId || !authUser.organizationId) {
+      return reply.status(401).send({ success: false, message: 'Authentication required.' });
+    }
+    if (role !== 'OWNER' && role !== 'PLANEXI_SUPER_ADMIN' && role !== 'SUPER_ADMIN') {
+      return reply.status(403).send({ success: false, message: 'Only the workspace owner can change these settings.' });
+    }
+    const body = (req.body || {}) as {
+      orgProfile?: Partial<OrganisationProfile> & { name?: string };
+      brandingPrimaryColor?: string;
+      brandingAccentColor?: string;
+      footerLegalText?: string;
+      invoiceTerms?: string;
+      vatEnabled?: boolean;
+      vatRatePercent?: number;
+      enabledCurrencies?: string[];
+      notificationRules?: NotificationRule[];
+      salesTargetNaira?: unknown;
+      monthlySalesTargetKobo?: unknown;
+    };
+
+    if (
+      body.vatRatePercent !== undefined &&
+      (typeof body.vatRatePercent !== 'number' ||
+        !Number.isFinite(body.vatRatePercent) ||
+        body.vatRatePercent < 0 ||
+        body.vatRatePercent > 100)
+    ) {
+      return reply.status(400).send({
+        success: false,
+        message: 'vatRatePercent must be a finite number between 0 and 100.',
+      });
+    }
+
+    const rawLogo = body.orgProfile?.logoUrl;
+    if (
+      rawLogo !== undefined &&
+      rawLogo !== '' &&
+      !(typeof rawLogo === 'string' && (/^https:\/\//i.test(rawLogo) || rawLogo.startsWith('/')))
+    ) {
+      return reply.status(400).send({
+        success: false,
+        message: 'logoUrl must be an https:// URL or relative path.',
+      });
+    }
+
+    const tenantState = getTenantWorkspaceState(authUser.organizationId);
+    const oldOrg = { ...tenantState.organisation };
+    if (body.orgProfile && typeof body.orgProfile === 'object') {
+      tenantState.organisation = {
+        ...tenantState.organisation,
+        legalName: body.orgProfile.legalName || body.orgProfile.name || tenantState.organisation.legalName,
+        tradingName: body.orgProfile.tradingName || body.orgProfile.name || tenantState.organisation.tradingName,
+        rcNumber: body.orgProfile.rcNumber || tenantState.organisation.rcNumber,
+        vatNumber: body.orgProfile.vatNumber || tenantState.organisation.vatNumber,
+        address: body.orgProfile.address || tenantState.organisation.address,
+        phone: body.orgProfile.phone || tenantState.organisation.phone,
+        email: body.orgProfile.email || tenantState.organisation.email,
+        logoUrl: rawLogo || tenantState.organisation.logoUrl,
+      };
+    }
+    tenantState.branding = {
+      ...tenantState.branding,
+      primaryColor: body.brandingPrimaryColor || tenantState.branding.primaryColor,
+      accentColor: body.brandingAccentColor || tenantState.branding.accentColor,
+      footerText: body.footerLegalText || tenantState.branding.footerText,
+      invoiceTerms: body.invoiceTerms || tenantState.branding.invoiceTerms,
+    };
+    if (
+      typeof body.vatEnabled === 'boolean' ||
+      typeof body.vatRatePercent === 'number' ||
+      Array.isArray(body.enabledCurrencies)
+    ) {
+      tenantState.currencyVat = {
+        ...tenantState.currencyVat,
+        isVatEnabled: typeof body.vatEnabled === 'boolean' ? body.vatEnabled : tenantState.currencyVat.isVatEnabled,
+        vatRatePercent: typeof body.vatRatePercent === 'number' ? body.vatRatePercent : tenantState.currencyVat.vatRatePercent,
+        enabledCurrencies: Array.isArray(body.enabledCurrencies) ? body.enabledCurrencies : tenantState.currencyVat.enabledCurrencies,
+      };
+    }
+    if (Array.isArray(body.notificationRules) && body.notificationRules.length <= 100) {
+      tenantState.notificationRules = body.notificationRules;
+    }
+    const monthlySalesTargetKobo =
+      typeof body.monthlySalesTargetKobo === 'number' && body.monthlySalesTargetKobo > 0
+        ? Math.round(body.monthlySalesTargetKobo)
+        : nairaToSalesTargetKobo(body.salesTargetNaira);
+    if (monthlySalesTargetKobo && mongoose.connection.readyState === 1) {
+      await OrganizationModel.findOneAndUpdate(
+        { organizationId: authUser.organizationId },
+        { $set: { monthlySalesTargetKobo } }
+      ).catch(() => {});
+    }
+    tenantState.auditTrail.unshift(
+      auditSettingsDiff(
+        'WorkspaceSettings',
+        authUser.email || 'Workspace Admin',
+        oldOrg,
+        tenantState.organisation
+      )
+    );
+    if (tenantState.auditTrail.length > 200) {
+      tenantState.auditTrail.length = 200;
+    }
+    return reply.send({
+      success: true,
+      savedAt: new Date().toISOString(),
+    });
   });
 
   /**

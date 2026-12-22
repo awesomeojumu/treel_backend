@@ -510,6 +510,17 @@ export function validateInviteState(params: {
 }
 
 // 5. 2FA TOTP & Recovery Code Generator
+export function generateTotpSecret(): string {
+  const raw = crypto.randomBytes(20);
+  let bits = '';
+  for (const byte of raw) bits += byte.toString(2).padStart(8, '0');
+  let out = '';
+  for (let i = 0; i + 5 <= bits.length; i += 5) {
+    out += BASE32_ALPHABET[parseInt(bits.slice(i, i + 5), 2)];
+  }
+  return out;
+}
+
 export function generateTwoFactorRecoveryCodes(): string[] {
   const codes: string[] = [];
   for (let i = 0; i < 8; i++) {
@@ -519,13 +530,58 @@ export function generateTwoFactorRecoveryCodes(): string[] {
   return codes;
 }
 
-export function verifyTotpCode(inputCode: string, secret: string): { valid: boolean; timeWindowSeconds: number } {
-  // Simulates TOTP verification with standard 30-second window
-  const cleanCode = inputCode.trim();
-  const valid = cleanCode === '123456' || cleanCode.length === 6 && /^\d+$/.test(cleanCode) && cleanCode.endsWith('0');
+const TOTP_STEP_SECONDS = 30;
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 
-  return {
-    valid,
-    timeWindowSeconds: 30,
-  };
+function decodeTotpKey(secret: string): Buffer {
+  const trimmed = secret.trim();
+  if (/^[A-Z2-7]+=*$/i.test(trimmed)) {
+    const clean = trimmed.replace(/=+$/, '').toUpperCase();
+    let bits = '';
+    for (const char of clean) {
+      const value = BASE32_ALPHABET.indexOf(char);
+      if (value < 0) return Buffer.from(trimmed, 'utf8');
+      bits += value.toString(2).padStart(5, '0');
+    }
+    const bytes: number[] = [];
+    for (let i = 0; i + 8 <= bits.length; i += 8) {
+      bytes.push(parseInt(bits.slice(i, i + 8), 2));
+    }
+    if (bytes.length > 0) return Buffer.from(bytes);
+  }
+  return Buffer.from(trimmed, 'utf8');
+}
+
+function hotp(key: Buffer, counter: number): string {
+  const counterBytes = Buffer.alloc(8);
+  counterBytes.writeBigUInt64BE(BigInt(counter));
+  const hmac = crypto.createHmac('sha1', key).update(counterBytes).digest();
+  const offset = hmac[hmac.length - 1]! & 0x0f;
+  const binary =
+    ((hmac[offset]! & 0x7f) << 24) |
+    (hmac[offset + 1]! << 16) |
+    (hmac[offset + 2]! << 8) |
+    hmac[offset + 3]!;
+  return String(binary % 1_000_000).padStart(6, '0');
+}
+
+export function verifyTotpCode(
+  inputCode: string,
+  secret: string,
+  nowMs = Date.now()
+): { valid: boolean; timeWindowSeconds: number } {
+  const cleanCode = inputCode.trim();
+  if (!/^\d{6}$/.test(cleanCode) || !secret.trim()) {
+    return { valid: false, timeWindowSeconds: TOTP_STEP_SECONDS };
+  }
+  const key = decodeTotpKey(secret);
+  const counter = Math.floor(nowMs / 1000 / TOTP_STEP_SECONDS);
+  const codeBytes = Buffer.from(cleanCode);
+  for (const step of [counter - 1, counter, counter + 1]) {
+    const expected = Buffer.from(hotp(key, step));
+    if (expected.length === codeBytes.length && crypto.timingSafeEqual(expected, codeBytes)) {
+      return { valid: true, timeWindowSeconds: TOTP_STEP_SECONDS };
+    }
+  }
+  return { valid: false, timeWindowSeconds: TOTP_STEP_SECONDS };
 }

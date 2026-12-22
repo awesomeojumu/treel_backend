@@ -1,8 +1,11 @@
 import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
+import crypto from 'crypto';
 import argon2 from 'argon2';
+import mongoose from 'mongoose';
 import {
   OrganizationModel,
   UserModel,
+  UserSessionModel,
   ClientModel,
   LeadModel,
   BookingModel,
@@ -22,37 +25,23 @@ async function resolveOrganization(req: FastifyRequest): Promise<{
   user?: any;
   org?: any;
 }> {
-  const query = (req.query || {}) as { orgId?: string; email?: string };
-  const headers = req.headers;
-  const orgHeader = (headers['x-organization-id'] || query.orgId) as string | undefined;
-  const emailHeader = (headers['x-user-email'] || query.email) as string | undefined;
-
-  // 1. By Email
-  if (emailHeader) {
-    const user = await UserModel.findOne({ email: emailHeader.trim().toLowerCase() }).lean();
-    if (user && user.organizationId) {
-      const org = await OrganizationModel.findOne({ organizationId: user.organizationId }).lean();
-      return { organizationId: user.organizationId, user, org };
-    }
+  const authUser = (req as any).authUser as { userId?: string; organizationId?: string } | undefined;
+  if (!authUser?.userId || !authUser.organizationId) {
+    const error = new Error('Authentication required.') as Error & { statusCode?: number };
+    error.statusCode = 401;
+    throw error;
   }
 
-  // 2. By Organization ID
-  if (orgHeader && orgHeader !== 'undefined' && orgHeader !== 'null') {
-    const org = await OrganizationModel.findOne({ organizationId: orgHeader }).lean();
-    const user = await UserModel.findOne({ organizationId: orgHeader, roleKey: 'OWNER' }).lean();
-    return { organizationId: orgHeader, user, org };
-  }
-
-  // 3. By latest active user in MongoDB Atlas
-  const latestUser = await UserModel.findOne({}).sort({ _id: -1 }).lean();
-  if (latestUser && latestUser.organizationId) {
-    const org = await OrganizationModel.findOne({ organizationId: latestUser.organizationId }).lean();
-    return { organizationId: latestUser.organizationId, user: latestUser, org };
-  }
-
-  // 4. Default fallback
-  const fallbackOrg = await OrganizationModel.findOne({ organizationId: 'org_skyline_lagos' }).lean();
-  return { organizationId: 'org_skyline_lagos', org: fallbackOrg };
+  const [org, user] = await Promise.all([
+    OrganizationModel.findOne({ organizationId: authUser.organizationId }).lean(),
+    UserModel.findOne({
+      userId: authUser.userId,
+      organizationId: authUser.organizationId,
+    })
+      .select('-passwordHash -totpSecret')
+      .lean(),
+  ]);
+  return { organizationId: authUser.organizationId, user, org };
 }
 
 export async function registerLiveDatabaseRoutes(app: FastifyInstance): Promise<void> {
@@ -60,11 +49,13 @@ export async function registerLiveDatabaseRoutes(app: FastifyInstance): Promise<
   app.get('/api/v1/live/workspace', async (req: FastifyRequest, reply: FastifyReply) => {
     try {
       const { organizationId, user, org } = await resolveOrganization(req);
-      const staffMembers = await UserModel.find({ organizationId }).select('-passwordHash').lean();
-      const clients = await ClientModel.find({ organizationId }).lean();
-      const leads = await LeadModel.find({ organizationId }).lean();
-      const bookings = await BookingModel.find({ organizationId }).lean();
-      const payments = await PaymentModel.find({ organizationId }).lean();
+      const [staffMembers, clients, leads, bookings, payments] = await Promise.all([
+        UserModel.find({ organizationId }).select('-passwordHash -totpSecret').lean(),
+        ClientModel.find({ organizationId }).lean(),
+        LeadModel.find({ organizationId }).lean(),
+        BookingModel.find({ organizationId }).lean(),
+        PaymentModel.find({ organizationId }).lean(),
+      ]);
 
       return reply.send({
         connected: true,
@@ -75,6 +66,7 @@ export async function registerLiveDatabaseRoutes(app: FastifyInstance): Promise<
           rcNumber: 'RC-PENDING',
           branch: 'Headquarters, Nigeria',
         },
+        enabledModules: Array.isArray(org?.enabledModules) ? org.enabledModules : undefined,
         staffCount: staffMembers.length,
         owner: staffMembers.find((s) => s.roleKey === 'OWNER') || user,
         staffMembers,
@@ -84,7 +76,7 @@ export async function registerLiveDatabaseRoutes(app: FastifyInstance): Promise<
         payments,
       });
     } catch (err: any) {
-      return reply.status(500).send({
+      return reply.status(err.statusCode || 500).send({
         connected: false,
         error: err.message,
       });
@@ -95,13 +87,15 @@ export async function registerLiveDatabaseRoutes(app: FastifyInstance): Promise<
   app.get('/api/v1/live/staff', async (req: FastifyRequest, reply: FastifyReply) => {
     try {
       const { organizationId } = await resolveOrganization(req);
-      const users = await UserModel.find({ organizationId }).select('-passwordHash').lean();
+      const users = await UserModel.find({ organizationId })
+        .select('-passwordHash -totpSecret')
+        .lean();
       return reply.send({
         total: users.length,
         users,
       });
     } catch (err: any) {
-      return reply.status(500).send({ error: err.message });
+      return reply.status(err.statusCode || 500).send({ error: err.message });
     }
   });
 
@@ -124,7 +118,27 @@ export async function registerLiveDatabaseRoutes(app: FastifyInstance): Promise<
         return reply.status(401).send({ error: 'Invalid email or password.' });
       }
 
+      if (user.twoFactorEnabled) {
+        return reply.status(403).send({
+          error: 'Two-factor authentication is required. Use /api/v1/auth/check-login to complete 2FA.',
+          requiresTwoFactor: true,
+        });
+      }
+
       const org = await OrganizationModel.findOne({ organizationId: user.organizationId }).lean();
+      const sessionId = crypto.randomBytes(16).toString('hex');
+      if (mongoose.connection.readyState === 1) {
+        await UserSessionModel.create({
+          sessionId,
+          userId: user.userId,
+          organizationId: user.organizationId,
+          device: 'API Login',
+          iconType: 'laptop',
+          ip: req.ip || 'unknown',
+          userAgent: String(req.headers['user-agent'] || ''),
+          revoked: false,
+        });
+      }
 
       const userSafe = {
         userId: user.userId,
@@ -144,20 +158,37 @@ export async function registerLiveDatabaseRoutes(app: FastifyInstance): Promise<
       return reply.send({
         success: true,
         user: userSafe,
-        token: `jwt_treel_${user.userId}_${Date.now()}`,
+        token: app.jwt.sign(
+          {
+            userId: user.userId,
+            email: user.email,
+            organizationId: user.organizationId,
+            role: user.roleKey,
+            sessionId,
+          },
+          { expiresIn: '24h' }
+        ),
       });
     } catch (err: any) {
-      return reply.status(500).send({ error: err.message });
+      return reply.status(err.statusCode || 500).send({ error: err.message });
     }
   });
 
-  // 4. Trigger Seeding via API
-  app.post('/api/v1/live/seed', async (_req: FastifyRequest, reply: FastifyReply) => {
+  // 4. Trigger Seeding via API (non-production SUPER_ADMIN only)
+  app.post('/api/v1/live/seed', async (req: FastifyRequest, reply: FastifyReply) => {
+    if (process.env.NODE_ENV === 'production') {
+      return reply.status(403).send({ error: 'Database seeding is disabled in production.' });
+    }
+    const authUser = (req as any).authUser as { role?: string } | undefined;
+    const role = String(authUser?.role || '').toUpperCase();
+    if (role !== 'PLANEXI_SUPER_ADMIN' && role !== 'SUPER_ADMIN') {
+      return reply.status(403).send({ error: 'SUPER_ADMIN privileges required to seed database.' });
+    }
     try {
       const summary = await seedLiveDatabase();
       return reply.send(summary);
     } catch (err: any) {
-      return reply.status(500).send({ error: err.message });
+      return reply.status(err.statusCode || 500).send({ error: err.message });
     }
   });
 
@@ -168,7 +199,7 @@ export async function registerLiveDatabaseRoutes(app: FastifyInstance): Promise<
       const clients = await ClientModel.find({ organizationId }).lean();
       return reply.send({ total: clients.length, clients });
     } catch (err: any) {
-      return reply.status(500).send({ error: err.message });
+      return reply.status(err.statusCode || 500).send({ error: err.message });
     }
   });
 
@@ -191,7 +222,7 @@ export async function registerLiveDatabaseRoutes(app: FastifyInstance): Promise<
       });
       return reply.status(201).send(client);
     } catch (err: any) {
-      return reply.status(400).send({ error: err.message });
+      return reply.status(err.statusCode || 400).send({ error: err.message });
     }
   });
 
@@ -202,7 +233,7 @@ export async function registerLiveDatabaseRoutes(app: FastifyInstance): Promise<
       const bookings = await BookingModel.find({ organizationId }).lean();
       return reply.send({ total: bookings.length, bookings });
     } catch (err: any) {
-      return reply.status(500).send({ error: err.message });
+      return reply.status(err.statusCode || 500).send({ error: err.message });
     }
   });
 
@@ -231,7 +262,7 @@ export async function registerLiveDatabaseRoutes(app: FastifyInstance): Promise<
       });
       return reply.status(201).send(booking);
     } catch (err: any) {
-      return reply.status(400).send({ error: err.message });
+      return reply.status(err.statusCode || 400).send({ error: err.message });
     }
   });
 
@@ -242,7 +273,7 @@ export async function registerLiveDatabaseRoutes(app: FastifyInstance): Promise<
       const leads = await LeadModel.find({ organizationId }).lean();
       return reply.send({ total: leads.length, leads });
     } catch (err: any) {
-      return reply.status(500).send({ error: err.message });
+      return reply.status(err.statusCode || 500).send({ error: err.message });
     }
   });
 
@@ -269,7 +300,7 @@ export async function registerLiveDatabaseRoutes(app: FastifyInstance): Promise<
       });
       return reply.status(201).send(lead);
     } catch (err: any) {
-      return reply.status(400).send({ error: err.message });
+      return reply.status(err.statusCode || 400).send({ error: err.message });
     }
   });
 
@@ -280,7 +311,7 @@ export async function registerLiveDatabaseRoutes(app: FastifyInstance): Promise<
       const payments = await PaymentModel.find({ organizationId }).lean();
       return reply.send({ total: payments.length, payments });
     } catch (err: any) {
-      return reply.status(500).send({ error: err.message });
+      return reply.status(err.statusCode || 500).send({ error: err.message });
     }
   });
 
@@ -317,7 +348,7 @@ export async function registerLiveDatabaseRoutes(app: FastifyInstance): Promise<
 
       return reply.status(201).send(payment);
     } catch (err: any) {
-      return reply.status(400).send({ error: err.message });
+      return reply.status(err.statusCode || 400).send({ error: err.message });
     }
   });
 }

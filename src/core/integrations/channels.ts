@@ -59,18 +59,17 @@ export class TransactionalEmailService {
             provider: 'Resend',
           };
         }
-      } catch (err: any) {
-        // Fall back gracefully
+      } catch {
+        // Provider rejected the send. Callers must not claim delivery.
       }
     }
 
-    const messageId = `EML_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     return {
       channel: 'EMAIL',
-      success: true,
-      messageId,
+      success: false,
+      messageId: '',
       recipient: message.to,
-      provider: 'Planexi-Transactional-Mailer',
+      provider: 'unconfigured',
     };
   }
 

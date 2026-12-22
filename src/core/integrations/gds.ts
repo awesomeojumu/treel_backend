@@ -140,6 +140,11 @@ export class GDSParser {
     isUrgent: boolean;
     hoursRemaining?: number;
   } {
+    const MONTHS: Record<string, number> = {
+      JAN: 0, FEB: 1, MAR: 2, APR: 3, MAY: 4, JUN: 5,
+      JUL: 6, AUG: 7, SEP: 8, OCT: 9, NOV: 10, DEC: 11,
+    };
+
     // Examples: "TK TL12NOV/LOS" or "7TAW12NOV/" or "TIME LIMIT 12NOV 1800"
     for (const line of lines) {
       const ttlMatch = line.match(/(?:TK\s*TL|7TAW|TIME\s*LIMIT|TICKET\s*BY)\s*[:/]?\s*(\d{1,2}[A-Z]{3}(?:\d{2,4})?)(?:\s*(\d{4}))?/i);
@@ -148,13 +153,41 @@ export class GDSParser {
         const timePart = ttlMatch[2] || '2359';
         const formatted = `${datePart} ${timePart.substring(0, 2)}:${timePart.substring(2, 4)}`;
 
-        // Approximate urgency: within 24 hours
-        // For testing and deterministic evaluation, if date is within 24h or string contains 'URGENT', mark urgent
-        const isUrgent = line.toUpperCase().includes('URGENT') || /TODAY|SOON/i.test(line);
+        if (line.toUpperCase().includes('URGENT') || /TODAY|SOON/i.test(line)) {
+          return { ttlDateStr: formatted, isUrgent: true, hoursRemaining: 12 };
+        }
+
+        const datePieces = datePart.match(/^(\d{1,2})([A-Z]{3})(\d{2,4})?$/);
+        const day = datePieces ? parseInt(datePieces[1]!, 10) : NaN;
+        const month = datePieces ? MONTHS[datePieces[2]!] : undefined;
+        const hour = parseInt(timePart.substring(0, 2), 10);
+        const minute = parseInt(timePart.substring(2, 4), 10);
+
+        if (Number.isFinite(day) && month !== undefined && Number.isFinite(hour) && Number.isFinite(minute)) {
+          const now = Date.now();
+          const nowDate = new Date(now);
+          let year = nowDate.getUTCFullYear();
+          if (datePieces?.[3]) {
+            const rawYear = parseInt(datePieces[3], 10);
+            year = datePieces[3].length === 2 ? 2000 + rawYear : rawYear;
+          }
+          // Interpret GDS time in Lagos WAT (UTC+1) -> subtract 1 hour for UTC
+          let ttlMs = Date.UTC(year, month, day, hour - 1, minute);
+          if (!datePieces?.[3] && ttlMs < now - 180 * 86400000) {
+            ttlMs = Date.UTC(year + 1, month, day, hour - 1, minute);
+          }
+          const hoursRemaining = Math.max(0, Math.round((ttlMs - now) / 3600000));
+          return {
+            ttlDateStr: formatted,
+            isUrgent: hoursRemaining <= 24,
+            hoursRemaining,
+          };
+        }
+
         return {
           ttlDateStr: formatted,
-          isUrgent,
-          hoursRemaining: isUrgent ? 12 : 72,
+          isUrgent: false,
+          hoursRemaining: 72,
         };
       }
     }

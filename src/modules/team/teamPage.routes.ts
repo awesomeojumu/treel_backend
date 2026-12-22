@@ -1,4 +1,5 @@
-import { FastifyInstance } from 'fastify';
+import crypto from 'crypto';
+import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   listTeamPageRules,
   resolveLiveAttendanceState,
@@ -6,6 +7,8 @@ import {
   validateLeaveRequest,
   listNigerianHolidays,
 } from '@/core/team/teamPageRules';
+import { TransactionalEmailService } from '@/core/integrations/channels';
+import { saveStaffInvite } from '@/modules/auth/staffInvites';
 
 export async function registerTeamPageRoutes(app: FastifyInstance) {
   // 1. List all 12 Page 18 Team Rules
@@ -119,8 +122,43 @@ export async function registerTeamPageRoutes(app: FastifyInstance) {
       roleKey: string;
       branchId: string;
     };
-  }>('/api/v1/team/invite', async (req, reply) => {
-    const { email, fullName, roleKey, branchId } = req.body || {};
+  }>('/api/v1/team/invite', async (req: FastifyRequest, reply: FastifyReply) => {
+    const authUser = (req as any).authUser as
+      | { organizationId?: string; userId?: string; email?: string; role?: string }
+      | undefined;
+    if (!authUser?.organizationId || !authUser.userId) {
+      return reply.status(401).send({ success: false, message: 'Authentication required.' });
+    }
+    const inviterRole = String(authUser.role || '').toUpperCase();
+    if (!['OWNER', 'OPERATIONS_MANAGER', 'PLANEXI_SUPER_ADMIN', 'SUPER_ADMIN'].includes(inviterRole)) {
+      return reply.status(403).send({
+        success: false,
+        message: 'Only workspace owners or operations managers can invite staff.',
+      });
+    }
+    const { email, fullName, roleKey, branchId } = (req.body || {}) as {
+      email?: string;
+      fullName?: string;
+      roleKey?: string;
+      branchId?: string;
+    };
+    if (!email || !fullName || !roleKey) {
+      return reply.status(400).send({ success: false, message: 'email, fullName, and roleKey are required.' });
+    }
+    const ALLOWED_INVITE_ROLES = new Set([
+      'OPERATIONS_MANAGER',
+      'SALES_AGENT',
+      'FINANCE_OFFICER',
+      'TICKETING_VISA_OFFICER',
+      'ACCOUNTANT',
+      'FIELD_STAFF',
+    ]);
+    if (!ALLOWED_INVITE_ROLES.has(roleKey.toUpperCase())) {
+      return reply.status(400).send({
+        success: false,
+        message: 'Invalid or disallowed invite roleKey.',
+      });
+    }
 
     const seatCheck = validateStaffInvite({
       currentActiveStaffCount: 18,
@@ -137,15 +175,45 @@ export async function registerTeamPageRoutes(app: FastifyInstance) {
       });
     }
 
+    const token = crypto.randomBytes(24).toString('hex');
+    const appOrigin = process.env.APP_ORIGIN || 'http://localhost:3000';
+    const inviteUrl = `${appOrigin}/auth/accept-invite?token=${token}`;
+    saveStaffInvite({
+      token,
+      email,
+      fullName,
+      roleKey,
+      organizationId: authUser.organizationId,
+      branchId: branchId || '',
+      agencyName: 'Agency Workspace',
+      inviterName: authUser.email || 'Workspace Owner',
+      expiresAt: Date.now() + 72 * 60 * 60 * 1000,
+      redeemed: false,
+      revoked: false,
+      maxSeats: 28,
+    });
+    const mailed = await TransactionalEmailService.send({
+      ...TransactionalEmailService.formatInviteEmail('Agency Workspace', inviteUrl),
+      to: email,
+    });
+    if (!mailed.success && process.env.NODE_ENV === 'production') {
+      return reply.status(503).send({
+        success: false,
+        message: 'The invitation was not emailed.',
+      });
+    }
     return {
       success: true,
-      inviteId: `INV-${Date.now()}`,
+      emailSent: mailed.success,
+      ...(mailed.success || process.env.NODE_ENV === 'production' ? {} : { devInviteToken: token }),
       email,
       fullName,
       roleKey,
       branchId,
       expiresInHours: 72,
-      message: `Invitation email sent to ${email}. Token valid for 72 hours.`,
+      message: mailed.success
+        ? `Invitation email sent to ${email}. Token valid for 72 hours.`
+        : 'Mailer is not configured. Use the development invite token on this machine only.',
       seatsRemaining: seatCheck.seatsRemaining,
     };
   });

@@ -3,6 +3,15 @@ import mongoose, { Schema, Document, Model } from 'mongoose';
 // -----------------------------------------------------------------------------
 // 1. Organization / Agency Model
 // -----------------------------------------------------------------------------
+export const DEFAULT_WORKSPACE_MODULES = [
+  'Flights (GDS PNR)',
+  'Hotels & Lodging',
+  'Visa Assistance',
+  'Corporate Travel',
+  'Hajj & Umrah Pilgrimage',
+  'Group Tours',
+] as const;
+
 export interface IOrganization extends Document {
   organizationId: string;
   name: string;
@@ -11,6 +20,8 @@ export interface IOrganization extends Document {
   countryCode: string;
   baseCurrency: string;
   vatRatePercent: number;
+  enabledModules: string[];
+  monthlySalesTargetKobo?: number;
   ownerUserId: string;
   createdAt: Date;
   updatedAt: Date;
@@ -25,6 +36,8 @@ const OrganizationSchema = new Schema<IOrganization>(
     countryCode: { type: String, default: 'NG' },
     baseCurrency: { type: String, default: 'NGN' },
     vatRatePercent: { type: Number, default: 7.5 },
+    enabledModules: { type: [String], default: () => [...DEFAULT_WORKSPACE_MODULES] },
+    monthlySalesTargetKobo: { type: Number, min: 0 },
     ownerUserId: { type: String, required: true },
   },
   { timestamps: true, collection: 'organizations' }
@@ -49,6 +62,8 @@ export interface IUser extends Document {
   bookingsCount: number;
   salesMonthKobo: number;
   collectedMonthKobo: number;
+  twoFactorEnabled?: boolean;
+  totpSecret?: string;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -70,6 +85,8 @@ const UserSchema = new Schema<IUser>(
     bookingsCount: { type: Number, default: 0 },
     salesMonthKobo: { type: Number, default: 0 },
     collectedMonthKobo: { type: Number, default: 0 },
+    twoFactorEnabled: { type: Boolean, default: false },
+    totpSecret: { type: String, default: '' },
   },
   { timestamps: true, collection: 'users' }
 );

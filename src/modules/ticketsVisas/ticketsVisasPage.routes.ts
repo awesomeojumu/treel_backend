@@ -14,16 +14,42 @@ import {
   PremiumService,
 } from '@/core/ticketsVisas/ticketsVisasPageRules';
 
-// In-memory data store for Tickets, Visas, Departures and Premium Services
-let ticketsStore: FlightTicket[] = [];
+// shortcut: in-memory tenant-scoped tickets & visas store, move to MongoDB before multi-instance deploy
+interface OrgTicketsVisasStore {
+  tickets: FlightTicket[];
+  departures: DepartureRecord[];
+  visaCases: VisaCase[];
+  premiumServices: PremiumService[];
+}
 
-let departuresStore: DepartureRecord[] = [];
+const ticketsVisasByOrg = new Map<string, OrgTicketsVisasStore>();
 
-let visaCasesStore: VisaCase[] = [];
+function getOrgStore(orgId: string): OrgTicketsVisasStore {
+  let store = ticketsVisasByOrg.get(orgId);
+  if (!store) {
+    store = { tickets: [], departures: [], visaCases: [], premiumServices: [] };
+    ticketsVisasByOrg.set(orgId, store);
+  }
+  return store;
+}
 
-let premiumServicesStore: PremiumService[] = [];
+function getAuthContext(request: any): { organizationId: string; userId: string; role: string } | null {
+  const auth = request.authUser as { organizationId?: string; userId?: string; role?: string } | undefined;
+  if (!auth?.organizationId || !auth?.userId) return null;
+  return {
+    organizationId: auth.organizationId,
+    userId: auth.userId,
+    role: auth.role || 'FIELD_STAFF',
+  };
+}
 
 export const registerTicketsVisasPageRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
+  app.addHook('preHandler', async (request, reply) => {
+    if (request.url.split('?')[0] === '/api/v1/tickets-visas/rules') return;
+    if (!getAuthContext(request)) {
+      return reply.status(401).send({ success: false, error: 'Authentication required.' });
+    }
+  });
   /**
    * GET /api/v1/tickets-visas/rules
    */
@@ -37,11 +63,12 @@ export const registerTicketsVisasPageRoutes: FastifyPluginAsync = async (app: Fa
   /**
    * GET /api/v1/tickets-visas/tickets
    */
-  app.get('/api/v1/tickets-visas/tickets', async () => {
+  app.get('/api/v1/tickets-visas/tickets', async (request) => {
+    const store = getOrgStore(getAuthContext(request)!.organizationId);
     return {
       success: true,
-      count: ticketsStore.length,
-      tickets: ticketsStore,
+      count: store.tickets.length,
+      tickets: store.tickets,
     };
   });
 
@@ -50,7 +77,9 @@ export const registerTicketsVisasPageRoutes: FastifyPluginAsync = async (app: Fa
    * Rules 1, 2, 3, 5, 6
    */
   app.post('/api/v1/tickets-visas/tickets/issue', async (request, reply) => {
-    const body = request.body as {
+    const auth = getAuthContext(request)!;
+    const store = getOrgStore(auth.organizationId);
+    const body = (request.body || {}) as {
       bookingId: string;
       passengerName: string;
       passportName: string;
@@ -87,7 +116,7 @@ export const registerTicketsVisasPageRoutes: FastifyPluginAsync = async (app: Fa
     }
 
     // Duplicate check
-    const isDuplicate = ticketsStore.some(
+    const isDuplicate = store.tickets.some(
       (t) => t.ticketNumber.replace(/[\s-]/g, '') === formatCheck.cleanNumber
     );
     if (isDuplicate) {
@@ -112,7 +141,7 @@ export const registerTicketsVisasPageRoutes: FastifyPluginAsync = async (app: Fa
     const paymentCheck = validateTicketPaymentClearance(
       body.clientPaidKobo,
       totalClientPrice,
-      Boolean(body.isOwnerOverride),
+      Boolean(body.isOwnerOverride) && auth.role === 'OWNER',
       body.paymentOverrideReason
     );
     if (!paymentCheck.canIssue) {
@@ -120,7 +149,7 @@ export const registerTicketsVisasPageRoutes: FastifyPluginAsync = async (app: Fa
     }
 
     const newTicket: FlightTicket = {
-      id: `TKT-2026-${String(ticketsStore.length + 1).padStart(3, '0')}`,
+      id: `TKT-2026-${String(store.tickets.length + 1).padStart(3, '0')}`,
       bookingId: body.bookingId,
       passenger: {
         id: `PAX-${Date.now()}`,
@@ -157,7 +186,7 @@ export const registerTicketsVisasPageRoutes: FastifyPluginAsync = async (app: Fa
       shareLogs: [],
     };
 
-    ticketsStore.unshift(newTicket);
+    store.tickets.unshift(newTicket);
 
     // Rule 6: Supplier cost added to Amounts owed
     return reply.status(201).send({
@@ -179,8 +208,9 @@ export const registerTicketsVisasPageRoutes: FastifyPluginAsync = async (app: Fa
    * Rule 7: Changes and refunds
    */
   app.post('/api/v1/tickets-visas/tickets/:id/amend', async (request, reply) => {
+    const store = getOrgStore(getAuthContext(request)!.organizationId);
     const { id } = request.params as { id: string };
-    const body = request.body as {
+    const body = (request.body || {}) as {
       type: 'change' | 'refund';
       penaltyFeeKobo: number;
       fareDifferenceKobo: number;
@@ -189,7 +219,7 @@ export const registerTicketsVisasPageRoutes: FastifyPluginAsync = async (app: Fa
       notes?: string;
     };
 
-    const ticket = ticketsStore.find((t) => t.id === id);
+    const ticket = store.tickets.find((t) => t.id === id);
     if (!ticket) {
       return reply.status(404).send({ success: false, error: 'Ticket not found.' });
     }
@@ -220,14 +250,15 @@ export const registerTicketsVisasPageRoutes: FastifyPluginAsync = async (app: Fa
    * Rule 8: Ticket copy PDF/image sharing log
    */
   app.post('/api/v1/tickets-visas/tickets/:id/share', async (request, reply) => {
+    const store = getOrgStore(getAuthContext(request)!.organizationId);
     const { id } = request.params as { id: string };
-    const { channel, recipient, sharedBy } = request.body as {
+    const { channel, recipient, sharedBy } = (request.body || {}) as {
       channel: 'whatsapp' | 'email' | 'link';
       recipient: string;
       sharedBy: string;
     };
 
-    const ticket = ticketsStore.find((t) => t.id === id);
+    const ticket = store.tickets.find((t) => t.id === id);
     if (!ticket) {
       return reply.status(404).send({ success: false, error: 'Ticket not found.' });
     }
@@ -252,10 +283,11 @@ export const registerTicketsVisasPageRoutes: FastifyPluginAsync = async (app: Fa
    * Rules 10, 11, 13: 7/14/30 days, sorted departure time, 72h risk evaluation, 6mo passport check
    */
   app.get('/api/v1/tickets-visas/departures', async (request) => {
+    const store = getOrgStore(getAuthContext(request)!.organizationId);
     const { windowDays = '30' } = request.query as { windowDays?: string };
     const maxDays = parseInt(windowDays, 10) || 30;
 
-    const filtered = departuresStore
+    const filtered = store.departures
       .filter((d) => d.daysUntilDeparture <= maxDays)
       .sort((a, b) => new Date(a.departureTimeLocal).getTime() - new Date(b.departureTimeLocal).getTime());
 
@@ -271,14 +303,15 @@ export const registerTicketsVisasPageRoutes: FastifyPluginAsync = async (app: Fa
    * Rule 12: Pre-flight reminder logged as shared, never claimed delivered
    */
   app.post('/api/v1/tickets-visas/departures/:id/send-reminder', async (request, reply) => {
+    const store = getOrgStore(getAuthContext(request)!.organizationId);
     const { id } = request.params as { id: string };
-    const { template, channel, sentBy } = request.body as {
+    const { template, channel, sentBy } = (request.body || {}) as {
       template: string;
       channel: 'whatsapp' | 'sms' | 'email';
       sentBy: string;
     };
 
-    const dep = departuresStore.find((d) => d.id === id);
+    const dep = store.departures.find((d) => d.id === id);
     if (!dep) {
       return reply.status(404).send({ success: false, error: 'Departure record not found.' });
     }
@@ -303,11 +336,12 @@ export const registerTicketsVisasPageRoutes: FastifyPluginAsync = async (app: Fa
   /**
    * GET /api/v1/tickets-visas/visas
    */
-  app.get('/api/v1/tickets-visas/visas', async () => {
+  app.get('/api/v1/tickets-visas/visas', async (request) => {
+    const store = getOrgStore(getAuthContext(request)!.organizationId);
     return {
       success: true,
-      count: visaCasesStore.length,
-      visas: visaCasesStore,
+      count: store.visaCases.length,
+      visas: store.visaCases,
     };
   });
 
@@ -316,8 +350,9 @@ export const registerTicketsVisasPageRoutes: FastifyPluginAsync = async (app: Fa
    * Rules 15, 16, 17, 19: Checklist submission check, refusal reason & refundability, appointment clash
    */
   app.put('/api/v1/tickets-visas/visas/:id/status', async (request, reply) => {
+    const store = getOrgStore(getAuthContext(request)!.organizationId);
     const { id } = request.params as { id: string };
-    const body = request.body as {
+    const body = (request.body || {}) as {
       status: VisaCase['status'];
       checklistOverrideReason?: string;
       refusalReason?: string;
@@ -326,7 +361,7 @@ export const registerTicketsVisasPageRoutes: FastifyPluginAsync = async (app: Fa
       appointmentDateTime?: string;
     };
 
-    const visaCase = visaCasesStore.find((v) => v.id === id);
+    const visaCase = store.visaCases.find((v) => v.id === id);
     if (!visaCase) {
       return reply.status(404).send({ success: false, error: 'Visa case not found.' });
     }
@@ -347,7 +382,7 @@ export const registerTicketsVisasPageRoutes: FastifyPluginAsync = async (app: Fa
       const clashCheck = checkAppointmentClash(
         visaCase.client.id,
         body.appointmentDateTime,
-        visaCasesStore,
+        store.visaCases,
         visaCase.id
       );
       if (clashCheck.hasClash) {
@@ -381,11 +416,12 @@ export const registerTicketsVisasPageRoutes: FastifyPluginAsync = async (app: Fa
   /**
    * GET /api/v1/tickets-visas/premium-services
    */
-  app.get('/api/v1/tickets-visas/premium-services', async () => {
+  app.get('/api/v1/tickets-visas/premium-services', async (request) => {
+    const store = getOrgStore(getAuthContext(request)!.organizationId);
     return {
       success: true,
-      count: premiumServicesStore.length,
-      services: premiumServicesStore,
+      count: store.premiumServices.length,
+      services: store.premiumServices,
     };
   });
 
@@ -394,7 +430,8 @@ export const registerTicketsVisasPageRoutes: FastifyPluginAsync = async (app: Fa
    * Rules 21, 22: Adds to booking total and supplier payables
    */
   app.post('/api/v1/tickets-visas/premium-services', async (request, reply) => {
-    const body = request.body as {
+    const store = getOrgStore(getAuthContext(request)!.organizationId);
+    const body = (request.body || {}) as {
       bookingId: string;
       bookingReference: string;
       type: PremiumService['type'];
@@ -422,7 +459,7 @@ export const registerTicketsVisasPageRoutes: FastifyPluginAsync = async (app: Fa
       createdAt: new Date().toISOString(),
     };
 
-    premiumServicesStore.push(newService);
+    store.premiumServices.push(newService);
 
     return reply.status(201).send({
       success: true,
@@ -442,10 +479,11 @@ export const registerTicketsVisasPageRoutes: FastifyPluginAsync = async (app: Fa
    * Rule 23: Credit note requirement on removing invoiced services
    */
   app.delete('/api/v1/tickets-visas/premium-services/:id', async (request, reply) => {
+    const store = getOrgStore(getAuthContext(request)!.organizationId);
     const { id } = request.params as { id: string };
     const { creditNoteReference } = request.query as { creditNoteReference?: string };
 
-    const service = premiumServicesStore.find((s) => s.id === id);
+    const service = store.premiumServices.find((s) => s.id === id);
     if (!service) {
       return reply.status(404).send({ success: false, error: 'Premium service not found.' });
     }
